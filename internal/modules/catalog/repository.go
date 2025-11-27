@@ -124,5 +124,17 @@ func (r *Repository) FindExpiringSoon(days int) ([]domain.Product, error) {
 }
 
 func (r *Repository) UpdateStock(id uint, quantity int) error {
-	return r.db.Model(&domain.Product{}).Where("id_producto = ?", id).Update("stock", gorm.Expr("stock + ?", quantity)).Error
+	result := r.db.Model(&domain.Product{}).
+		Where("id_producto = ? AND stock + ? >= 0", id, quantity).
+		Update("stock", gorm.Expr("stock + ?", quantity))
+
+	if result.Error != nil {
+		return result.Error
+	}
+
+	if result.RowsAffected == 0 {
+		return errors.New("insufficient stock to complete operation")
+	}
+
+	return nil
 }
