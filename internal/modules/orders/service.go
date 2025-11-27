@@ -22,42 +22,52 @@ func NewService(repo *Repository, catalogRepo *catalogRepo.Repository) *Service 
 }
 
 func (s *Service) Create(req CreateOrderRequest) (*domain.Order, error) {
-	orderDetails := make([]domain.OrderDetail, len(req.Items))
+	var order *domain.Order
 
-	for i, itemReq := range req.Items {
-		product, err := s.catalogRepo.FindByID(itemReq.ProductID)
-		if err != nil {
-			return nil, fmt.Errorf("product with id %d not found", itemReq.ProductID)
+	if err := s.repo.WithTransaction(func(txRepo *Repository) error {
+		txCatalogRepo := catalogRepo.NewRepository(txRepo.db)
+
+		orderDetails := make([]domain.OrderDetail, len(req.Items))
+
+		for i, itemReq := range req.Items {
+			product, err := txCatalogRepo.FindByID(itemReq.ProductID)
+			if err != nil {
+				return fmt.Errorf("product with id %d not found", itemReq.ProductID)
+			}
+
+			if product.Stock < itemReq.Quantity {
+				return fmt.Errorf("insufficient stock for product %s (id: %d). Available: %d, Requested: %d",
+					product.Name, itemReq.ProductID, product.Stock, itemReq.Quantity)
+			}
+
+			orderDetails[i] = domain.OrderDetail{
+				ProductID: itemReq.ProductID,
+				Quantity:  itemReq.Quantity,
+				UnitPrice: itemReq.UnitPrice,
+			}
 		}
 
-		if product.Stock < itemReq.Quantity {
-			return nil, fmt.Errorf("insufficient stock for product %s (id: %d). Available: %d, Requested: %d",
-				product.Name, itemReq.ProductID, product.Stock, itemReq.Quantity)
+		order = &domain.Order{
+			ClientID:      req.ClientID,
+			StoreID:       req.StoreID,
+			Date:          time.Now(),
+			PaymentMethod: req.PaymentMethod,
+			Details:       orderDetails,
 		}
 
-		orderDetails[i] = domain.OrderDetail{
-			ProductID: itemReq.ProductID,
-			Quantity:  itemReq.Quantity,
-			UnitPrice: itemReq.UnitPrice,
+		if err := txRepo.Create(order); err != nil {
+			return err
 		}
-	}
 
-	order := &domain.Order{
-		ClientID:      req.ClientID,
-		StoreID:       req.StoreID,
-		Date:          time.Now(),
-		PaymentMethod: req.PaymentMethod,
-		Details:       orderDetails,
-	}
+		for _, item := range orderDetails {
+			if err := txCatalogRepo.UpdateStock(item.ProductID, -item.Quantity); err != nil {
+				return err
+			}
+		}
 
-	if err := s.repo.CreateWithItems(order, orderDetails); err != nil {
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("error creating order: %w", err)
-	}
-
-	for _, item := range orderDetails {
-		if err := s.catalogRepo.UpdateStock(item.ProductID, -item.Quantity); err != nil {
-			return nil, fmt.Errorf("error updating stock for product %d: %w", item.ProductID, err)
-		}
 	}
 
 	return order, nil
@@ -133,40 +143,47 @@ func (s *Service) ListByStore(storeID uint, page, limit int) ([]domain.Order, in
 }
 
 func (s *Service) AddOrderItem(orderID uint, req AddOrderItemRequest) (*domain.OrderDetail, error) {
-	_, err := s.repo.FindByID(orderID)
-	if err != nil {
+	var addedItem *domain.OrderDetail
+
+	if err := s.repo.WithTransaction(func(txRepo *Repository) error {
+		txCatalogRepo := catalogRepo.NewRepository(txRepo.db)
+
+		if _, err := txRepo.FindByID(orderID); err != nil {
+			return err
+		}
+
+		product, err := txCatalogRepo.FindByID(req.ProductID)
+		if err != nil {
+			return fmt.Errorf("product with id %d not found", req.ProductID)
+		}
+
+		if product.Stock < req.Quantity {
+			return fmt.Errorf("insufficient stock for product %s. Available: %d, Requested: %d",
+				product.Name, product.Stock, req.Quantity)
+		}
+
+		item := &domain.OrderDetail{
+			OrderID:   orderID,
+			ProductID: req.ProductID,
+			Quantity:  req.Quantity,
+			UnitPrice: req.UnitPrice,
+		}
+
+		if err := txRepo.CreateDetail(item); err != nil {
+			return fmt.Errorf("error adding item to order: %w", err)
+		}
+
+		if err := txCatalogRepo.UpdateStock(req.ProductID, -req.Quantity); err != nil {
+			return fmt.Errorf("error updating stock: %w", err)
+		}
+
+		addedItem = item
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 
-	product, err := s.catalogRepo.FindByID(req.ProductID)
-	if err != nil {
-		return nil, fmt.Errorf("product with id %d not found", req.ProductID)
-	}
-
-	if product.Stock < req.Quantity {
-		return nil, fmt.Errorf("insufficient stock for product %s. Available: %d, Requested: %d",
-			product.Name, product.Stock, req.Quantity)
-	}
-
-	item := &domain.OrderDetail{
-		OrderID:   orderID,
-		ProductID: req.ProductID,
-		Quantity:  req.Quantity,
-		UnitPrice: req.UnitPrice,
-	}
-
-	if err := s.repo.CreateDetail(item); err != nil {
-		return nil, fmt.Errorf("error adding item to order: %w", err)
-	}
-
-	if err := s.catalogRepo.UpdateStock(req.ProductID, -req.Quantity); err != nil {
-		return nil, fmt.Errorf("error updating stock: %w", err)
-	}
-
-	// Verify order exists to ensure consistency
-	_, _ = s.repo.FindByID(orderID)
-
-	return item, nil
+	return addedItem, nil
 }
 
 func (s *Service) UpdateOrderItem(orderID, itemID uint, req UpdateOrderItemRequest) (*domain.OrderDetail, error) {

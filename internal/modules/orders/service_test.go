@@ -60,7 +60,7 @@ func createStoreAndProduct(db *gorm.DB, stock int) (uint, uint) {
 		Price:          100.0,
 		ExpirationDate: time.Now().Add(24 * time.Hour),
 		Stock:          stock,
-		StoreID:       store.ID,
+		StoreID:        store.ID,
 	}
 	db.Create(&product)
 
@@ -130,4 +130,35 @@ func TestCreateOrder_ProductNotFound(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, order)
 	assert.Contains(t, err.Error(), "product with id 999 not found")
+}
+
+func TestAddOrderItem_PreventsOverselling(t *testing.T) {
+	db, _ := setupTestDB()
+	service := setupService(db)
+	clientID := createClient(db)
+	storeID, productID := createStoreAndProduct(db, 1)
+
+	orderReq := orders.CreateOrderRequest{
+		ClientID: clientID,
+		StoreID:  storeID,
+		Items: []orders.OrderItemRequest{
+			{ProductID: productID, Quantity: 1, UnitPrice: 100.0},
+		},
+	}
+
+	order, err := service.Create(orderReq)
+	assert.NoError(t, err)
+
+	_, err = service.AddOrderItem(order.ID, orders.AddOrderItemRequest{
+		ProductID: productID,
+		Quantity:  1,
+		UnitPrice: 100.0,
+	})
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "insufficient stock")
+
+	var product domain.Product
+	db.First(&product, productID)
+	assert.Equal(t, 0, product.Stock)
 }
